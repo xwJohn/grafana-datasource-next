@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	// "github.com/davecgh/go-spew/spew"
 	"github.com/dolphindb/api-go/v3/model"
@@ -17,7 +18,7 @@ func TransformDataForm(dataform model.DataForm, framename string) (*data.Frame, 
 		frame := data.NewFrame(framename)
 		return frame, errors.New("get dataform error")
 	}
-		
+
 	// 获取 dataform 的类型
 	dataform_type := dataform.GetDataForm()
 
@@ -98,9 +99,30 @@ func TransformDataFormToValues(df model.DataForm) ([]map[string]interface{}, err
 }
 
 func transformTableToValues(tb *model.Table) ([]map[string]interface{}, error) {
-	// 超过一列就报错
+	if tb.Columns() == 0 {
+		return []map[string]interface{}{}, errors.New("table contains no columns")
+	}
+
+	// 兼容 Grafana Query 变量协议：支持 __text / __value 双列
 	if tb.Columns() > 1 {
-		return []map[string]interface{}{}, errors.New("table contains more than one column")
+		textColIdx, valueColIdx, ok := findTextValueColumns(tb.ColNames)
+		if !ok {
+			return []map[string]interface{}{}, errors.New("table contains more than one column, only single column or __text/__value columns are supported")
+		}
+
+		textColumnData := tb.GetColumnByIndex(textColIdx)
+		textColumnValues, err := TransformVector(textColumnData)
+		if err != nil {
+			return []map[string]interface{}{}, errors.New("unable to transform table text column to values")
+		}
+
+		valueColumnData := tb.GetColumnByIndex(valueColIdx)
+		valueColumnValues, err := TransformVector(valueColumnData)
+		if err != nil {
+			return []map[string]interface{}{}, errors.New("unable to transform table value column to values")
+		}
+
+		return convertTextValueColumns(textColumnValues, valueColumnValues)
 	}
 
 	// 只转换第一列
@@ -112,6 +134,51 @@ func transformTableToValues(tb *model.Table) ([]map[string]interface{}, error) {
 	values := columnValues
 
 	return convertValues(values)
+}
+
+func findTextValueColumns(columnNames []string) (textColIdx int, valueColIdx int, ok bool) {
+	textColIdx = -1
+	valueColIdx = -1
+
+	for i, columnName := range columnNames {
+		normalized := strings.ToLower(strings.TrimSpace(columnName))
+		if normalized == "__text" {
+			textColIdx = i
+		}
+		if normalized == "__value" {
+			valueColIdx = i
+		}
+	}
+
+	if textColIdx >= 0 && valueColIdx >= 0 {
+		return textColIdx, valueColIdx, true
+	}
+
+	return -1, -1, false
+}
+
+func convertTextValueColumns(textColumnValues interface{}, valueColumnValues interface{}) ([]map[string]interface{}, error) {
+	textSlice := reflect.ValueOf(textColumnValues)
+	valueSlice := reflect.ValueOf(valueColumnValues)
+
+	if textSlice.Kind() != reflect.Slice || valueSlice.Kind() != reflect.Slice {
+		return nil, errors.New("text/value columns must be slices")
+	}
+
+	if textSlice.Len() != valueSlice.Len() {
+		return nil, errors.New("text/value columns length mismatch")
+	}
+
+	result := make([]map[string]interface{}, textSlice.Len())
+	for i := 0; i < textSlice.Len(); i++ {
+		text := stringifyMetricFindCell(textSlice.Index(i))
+		result[i] = map[string]interface{}{
+			"text":  text,
+			"value": valueSlice.Index(i).Interface(),
+		}
+	}
+
+	return result, nil
 }
 
 // func convert(values interface{}) []map[string]interface{} {
@@ -135,11 +202,33 @@ func convertValues(columnValues interface{}) ([]map[string]interface{}, error) {
 	result := make([]map[string]interface{}, v.Len())
 	for i := 0; i < v.Len(); i++ {
 		value := v.Index(i).Interface()
-		elem := v.Index(i).Elem()
+		text := stringifyMetricFindCell(v.Index(i))
 		result[i] = map[string]interface{}{
-			"text":  fmt.Sprintf("%v", elem),
+			"text":  text,
 			"value": value,
 		}
 	}
 	return result, nil
+}
+
+func stringifyMetricFindCell(v reflect.Value) string {
+	if !v.IsValid() {
+		return ""
+	}
+
+	if v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return ""
+		}
+		return fmt.Sprintf("%v", v.Elem().Interface())
+	}
+
+	return fmt.Sprintf("%v", v.Interface())
 }
